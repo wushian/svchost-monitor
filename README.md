@@ -79,13 +79,13 @@ Every log line goes to Serilog: console + logs\monitor-YYYYMMDD.log (rolls daily
 | `TelegramNotifier.cs` | Builds the MarkdownV2 alert with escaping, resolves host IP, POSTs to the Telegram Bot API, falls back to plain text on 400 |
 | `Models.cs` | `MonitorOptions`, `TelegramOptions`, `KilledProcessInfo` record |
 | `sys.ini.example` | Tracked configuration template |
-| `sys.ini` | Real local configuration — **gitignored**; copied to output only if it exists |
-| `install_service.bat` | Admin-only: `sc create` the service as `LocalSystem`, auto-start, set failure recovery, then `net start` |
+| `sys.ini` | Real local configuration — **gitignored**; if it exists it is copied to the build output, never to publish output |
+| `install_service.bat` | Admin-only: create `sys.ini` from the template if missing, `sc create` the service as `LocalSystem`, auto-start, set failure recovery, then `net start` |
 | `uninstall_service.bat` | Admin-only: `net stop` + `sc delete` |
-| `SvchostMonitor.csproj` | `net8.0-windows`, Worker SDK, nullable + implicit usings enabled |
+| `SvchostMonitor.csproj` | `net8.0-windows`, Worker SDK, nullable + implicit usings enabled; keeps `sys.ini` out of publish output |
 | `SvchostMonitor.sln` | Visual Studio solution containing the one project |
 | `Properties/PublishProfiles/FolderProfile.pubxml` | Visual Studio folder-publish profile; not used by the release workflow |
-| `.github/workflows/release.yml` | Tag-triggered build + GitHub Release with two zips |
+| `.github/workflows/release.yml` | Tag-triggered build + GitHub Release with one portable zip |
 
 ## Requirements
 
@@ -94,8 +94,9 @@ Every log line goes to Serilog: console + logs\monitor-YYYYMMDD.log (rolls daily
   machine whose newest SDK is 10.0.405 (there is no `global.json`, so the newest installed SDK is
   used). The release workflow installs the 8.0.x SDK
 - **Run:** the plain **.NET 8 Runtime** (`Microsoft.NETCore.App` 8.0, verified in the generated
-  `runtimeconfig.json`) on the target — the Desktop Runtime is not needed — *or* a self-contained
-  build, which needs no runtime
+  `runtimeconfig.json`) on the target — the Desktop Runtime is not needed.
+  The release zip requires it; the only way to run without it is a self-contained build you
+  [make yourself](#self-contained-variant-optional)
 - Administrator privileges to install the service
 - The WMI service (`Winmgmt`) must be running — the protected-service guard queries
   `Win32_Service` through it
@@ -104,7 +105,7 @@ Every log line goes to Serilog: console + logs\monitor-YYYYMMDD.log (rolls daily
 
 `sys.ini` is **not tracked in git** — it holds real credentials. The tracked template is
 `sys.ini.example`; copy it to `sys.ini` and fill it in, or supply secrets via environment
-variables (see below).
+variables (see below). `install_service.bat` makes that copy for you if `sys.ini` is missing.
 
 `sys.ini` must sit **next to the executable** — it is resolved from `AppContext.BaseDirectory`,
 not the working directory. It is loaded with `optional: false`, so **a missing `sys.ini` throws
@@ -207,19 +208,28 @@ warning saying `N process(es) went unreported` and returns — the kill still ha
 ## Download a release
 
 Pushing a `v*` tag runs `.github/workflows/release.yml` (`windows-latest`, .NET 8 SDK) and publishes
-a GitHub Release with two zips. Verified for v0.1.0:
+a GitHub Release with one zip, `SvchostMonitor-<version>-portable.zip`. It is a framework-dependent
+build: **the target machine must have the .NET 8 Runtime installed.**
 
-| Zip | Contents | Size | Runtime on the target |
-|-----|----------|------|-----------------------|
-| `SvchostMonitor-0.1.0-win-x64.zip` | Framework-dependent build | ~1.1 MB | .NET 8 Runtime |
-| `SvchostMonitor-0.1.0-win-x64-self-contained.zip` | Single-file exe | ~30 MB | None |
+The zip (~1.2 MB) contains:
 
-Each zip includes `SvchostMonitor.exe`, `sys.ini.example`, `install_service.bat`, and
-`uninstall_service.bat`. Neither contains `sys.ini` — the workflow fails the build if one is
-present — so:
+- `SvchostMonitor.exe` with its DLLs, `.deps.json`, `.runtimeconfig.json`, `.pdb`, and a `runtimes\`
+  subfolder — the exe does not run without them, so keep the whole folder together
+- `sys.ini.example`
+- `install_service.bat` and `uninstall_service.bat`
 
-- A fresh install must copy `sys.ini.example` to `sys.ini`, or the service will not start.
-- Unzipping an upgrade over an existing install does not overwrite your `sys.ini`.
+It does not contain `sys.ini` — the workflow fails if one is present — so:
+
+- On a fresh install, `install_service.bat` creates `sys.ini` from the template (see
+  [Step 2](#step-2--configure-sysini)).
+- Unzipping an upgrade over an existing install keeps your `sys.ini`. Stop the service first
+  (`net stop ProcessMemMonitor`), because Windows locks a running exe, then start it again.
+
+> **v0.1.0 and v0.1.1 use the old layout**: two zips each, `SvchostMonitor-<version>-win-x64.zip`
+> (framework-dependent) and `SvchostMonitor-<version>-win-x64-self-contained.zip` (single exe, no
+> runtime needed). The single portable zip applies from the next release. Its contents and size
+> above come from running the workflow's publish and zip commands locally on 2026-12-30; the updated
+> workflow has not run on GitHub yet.
 
 Running the workflow manually from a branch (`workflow_dispatch`) only uploads a workflow artifact;
 it creates no Release. There is no CI on ordinary pushes or pull requests — the build is only
@@ -227,44 +237,52 @@ checked when a tag is pushed.
 
 ## Build
 
-Self-contained, **single file** — this is what makes the two-file deployment below true:
+This is the command the release workflow uses (which also passes `--no-restore` and
+`-p:Version=…`). The output needs the .NET 8 Runtime on the target:
+
+```bat
+dotnet publish SvchostMonitor.csproj -c Release -o publish
+```
+
+Verified 2026-12-30: 0 warnings, 0 errors, 48 files including the `runtimes\` subfolder. Copy the
+whole folder. The two `.bat` files are not part of the publish output; the workflow adds them to the
+zip, and after a local publish you copy them from the repo root.
+
+A publish never includes your real `sys.ini`, only `sys.ini.example`. Verified 2026-12-30 by
+publishing into an empty folder with a `sys.ini` present in the project folder. Publishing does not
+delete old files, though: a `publish\` folder left from before this change can still hold a
+`sys.ini`, so check it before handing the folder out. `dotnet build` and `dotnet run` still copy
+`sys.ini` to `bin\`.
+
+### Self-contained variant (optional)
+
+For a machine where the .NET 8 Runtime cannot be installed, build a single-file exe that carries the
+runtime. The releases do not include this variant. Empty `publish\` first if it holds a portable
+build, so the two do not mix:
 
 ```bat
 dotnet publish SvchostMonitor.csproj -c Release -r win-x64 --self-contained true ^
   -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
 ```
 
-`publish\` then contains `SvchostMonitor.exe` (~67 MB), `SvchostMonitor.pdb`, `sys.ini.example`,
-and — if one exists in the project folder — `sys.ini`.
-
-> ⚠ **A local publish copies your real `sys.ini`.** The csproj includes it whenever it exists in the
-> project folder, so do not zip and hand out a local `publish\` folder without removing it first.
-
-Without `-p:PublishSingleFile=true`, the same command emits **225 files / ~73 MB** — the exe
-alone will not run, you must copy the whole folder.
-
-Framework-dependent build (requires .NET 8 runtime on the target):
-
-```bat
-dotnet publish SvchostMonitor.csproj -c Release -o publish
-```
-
-Verified 2026-12-30: this emits 45 files, including `SvchostMonitor.exe`, `SvchostMonitor.pdb`,
-`sys.ini.example`, and `sys.ini` (present in the project folder at the time). Copy the whole folder.
+`publish\` then contains `SvchostMonitor.exe` (~67 MB), `SvchostMonitor.pdb`, and
+`sys.ini.example`. Without `-p:PublishSingleFile=true`, the same command emits **225 files /
+~73 MB**, and you must copy the whole folder. (The 225-file figure is from an earlier
+build, not re-checked.)
 
 ## Installation
 
 ### Step 1 — Deploy
 
-Unzip a release, or copy a local publish, to a folder on the target machine, e.g.
-`C:\Tools\SvchostMonitor\`:
+Unzip a release, or copy the **whole** folder of a local publish, to a folder on the target machine,
+e.g. `C:\Tools\SvchostMonitor\`:
 
 | File | Source | Notes |
 |------|--------|-------|
-| `SvchostMonitor.exe` | release zip or `publish\` | Single-file build; otherwise copy the entire zip contents or `publish\` folder |
-| `sys.ini` | copy from `sys.ini.example` | Must be beside the exe; not in git |
-| `install_service.bat` | release zip or repo root | Already in the release zips; **not produced by `dotnet publish`** — after a local publish, copy it from the repo |
-| `uninstall_service.bat` | release zip or repo root | Same |
+| `SvchostMonitor.exe`, its DLLs and `.json` files, `runtimes\` | release zip or `publish\` | Keep them together; the exe alone does not run. Needs the .NET 8 Runtime |
+| `sys.ini.example` | release zip or `publish\` | Template that `install_service.bat` copies |
+| `install_service.bat`, `uninstall_service.bat` | release zip or repo root | **Not produced by `dotnet publish`** — after a local publish, copy them from the repo |
+| `sys.ini` | created in Step 2 | Must be beside the exe; not in git or in the zip |
 
 Pick a folder the `LocalSystem` account can write to — the service creates a `logs\`
 subdirectory next to the exe. Serilog's file sink fails silently if it cannot, so under
@@ -274,6 +292,10 @@ subdirectory next to the exe. Serilog's file sink fails silently if it cannot, s
 
 Copy `sys.ini.example` to `sys.ini` and fill in `BotToken`, `ChatId`, and the `Monitor` values
 for this machine. The template ships with `DryRun=true`; **leave it that way for the first run.**
+
+If you skip the copy, `install_service.bat` creates `sys.ini` from the template when it is missing;
+it never overwrites an existing one. The created file still holds the Telegram placeholders, so no
+alert is sent until you edit it and restart the service (or supply them via environment variables).
 
 ### Step 3 — Test Telegram (recommended)
 
@@ -295,12 +317,14 @@ With `DryRun=true` in `sys.ini` (the template's setting) the line ends
 
 **Read the log line, not the exit code.** `--test` exits with code 0 even when Telegram is
 unconfigured or the POST fails. The exception is a missing `sys.ini`: `--test` requires the file and
-throws without it.
+throws without it. Before the first install, copy it manually as in Step 2.
 
 ### Step 4 — Install as a Windows Service
 
-Run `install_service.bat` **as Administrator**. It verifies the exe is present, deletes any
-existing `ProcessMemMonitor` service, creates a new one, sets its recovery options, and starts it.
+Run `install_service.bat` **as Administrator**. It verifies the exe is present, creates
+`sys.ini` from `sys.ini.example` if it is missing (and stops with an error if neither exists),
+deletes any existing `ProcessMemMonitor` service, creates a new one, sets its recovery options, and
+starts it.
 
 > ⚠ **The service starts immediately with whatever `sys.ini` currently says.** With the shipped
 > template that is a dry run: nothing is killed. An existing `sys.ini` with `DryRun=false` starts
@@ -469,3 +493,5 @@ adapter's address, not the LAN address.
   hosting `BrokerInfrastructure, DcomLaunch, PlugPlay, Power` was skipped by the guard, and 3 others
   were listed as "would kill". Still **not** executed: `sc create` installation, the
   `sc failure` recovery settings, a real `Kill()`, and a live Telegram delivery in this pass.
+  The `sys.ini` creation step of `install_service.bat` was tested on its own, without the `sc`
+  commands.

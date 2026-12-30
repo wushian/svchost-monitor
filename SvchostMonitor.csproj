@@ -20,12 +20,15 @@
 
   <ItemGroup>
     <!-- sys.ini is gitignored (it holds real secrets); a fresh clone only has the template,
-         so the include must be conditional or the build breaks. -->
+         so the include must be conditional or the build breaks.
+         sys.ini goes to the build output (for dotnet run) but never to publish: a publish folder
+         must not carry the real config, and a zip must not overwrite a deployed sys.ini on upgrade. -->
     <Content Include="sys.ini.example">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
     <Content Include="sys.ini" Condition="Exists('sys.ini')">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>Never</CopyToPublishDirectory>
     </Content>
   </ItemGroup>
 

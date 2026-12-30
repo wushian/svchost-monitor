@@ -3,6 +3,7 @@
 :: Process Memory Monitor - Install as Windows Service
 :: Must be run as Administrator
 :: EXE must already exist in the same folder as this script.
+:: Creates sys.ini from sys.ini.example if missing; never overwrites it.
 :: ============================================================
 net session >nul 2>&1
 if %errorLevel% neq 0 (
@@ -12,12 +13,19 @@ if %errorLevel% neq 0 (
 
 set "SCRIPT_DIR=%~dp0"
 set "EXE=%SCRIPT_DIR%SvchostMonitor.exe"
+set "INI=%SCRIPT_DIR%sys.ini"
 set "SVC_NAME=ProcessMemMonitor"
 set "SVC_DISPLAY=Process Memory Monitor"
 
 :: Verify EXE exists before proceeding.
 :: Keep this on one line: a ")" in the path would close a parenthesised block early.
 if not exist "%EXE%" echo [ERROR] SvchostMonitor.exe not found in "%SCRIPT_DIR%" & pause & exit /b 1
+
+:: First install: create sys.ini from the template. An existing sys.ini is never touched.
+:: One line per command, no parenthesised blocks, for the same reason as above.
+if not exist "%INI%" if not exist "%INI%.example" echo [ERROR] Neither sys.ini nor sys.ini.example found in "%SCRIPT_DIR%" & pause & exit /b 1
+if not exist "%INI%" copy "%INI%.example" "%INI%" >nul && echo [INFO] Created sys.ini from the template: DryRun=true, Telegram placeholders - edit it.
+if not exist "%INI%" echo [ERROR] Could not create sys.ini in "%SCRIPT_DIR%" & pause & exit /b 1
 
 echo ============================================================
 echo  Installing: %SVC_NAME%
