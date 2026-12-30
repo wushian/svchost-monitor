@@ -1,0 +1,45 @@
+name: CI
+
+# 每次推送到 master 或開 PR 時建置並執行測試。只檢查,不打包也不建立 Release
+# (發版由 release.yml 在推送 v* tag 時處理)。
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  SOLUTION: SvchostMonitor.sln
+  CONFIGURATION: Release
+
+jobs:
+  build-and-test:
+    # TFM 為 net8.0-windows,測試也必須在 Windows 上執行。
+    runs-on: windows-latest
+
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: 取得原始碼
+        uses: actions/checkout@v7
+
+      # 測試以 .NET 8 Runtime 執行,由這個 SDK 一併提供。
+      - name: 安裝 .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: 還原相依套件
+        run: dotnet restore ${{ env.SOLUTION }}
+
+      # 目前建置沒有任何警告,以 -warnaserror 維持這個狀態。
+      - name: 建置(警告視為錯誤)
+        run: dotnet build ${{ env.SOLUTION }} -c ${{ env.CONFIGURATION }} --no-restore --nologo -warnaserror
+
+      - name: 執行測試
+        run: dotnet test ${{ env.SOLUTION }} -c ${{ env.CONFIGURATION }} --no-build --nologo

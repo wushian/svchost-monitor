@@ -6,8 +6,9 @@
 ;
 ; 優先順序（低→高）：sys.ini < 環境變數 < 命令列參數
 ; 環境變數寫法（推薦用於存放機密）：
-;   setx Telegram__BotToken "123456:ABC..."
-;   setx Telegram__ChatId   "-1001234567890"
+;   setx Telegram__BotToken "123456:ABC..." /M
+;   setx Telegram__ChatId   "-1001234567890" /M
+; 必須加 /M（系統層級，需系統管理員），LocalSystem 服務才看得到；變更後要重新開機，服務才會讀到新值。
 ; 命令列覆蓋範例：
 ;   SvchostMonitor.exe --Monitor:ProcessName notepad --Monitor:MemThresholdGb 0.5
 ; ============================================================
@@ -19,6 +20,10 @@ ProcessName=svchost
 MemThresholdGb=2.0
 ; 檢查間隔（秒）
 CheckIntervalSeconds=300
+; 重複通知間隔（分鐘）：仍超過上限但沒有被 Kill 的行程（演練模式、受保護、Kill 失敗），
+; 第一次會立即通知，之後每隔這段時間才再通知一次。0 = 每次檢查都通知。
+; 真的 Kill 掉的行程不受此限制，一律通知。
+RepeatAlertMinutes=60
 ; 自訂備註，會顯示在 Telegram 通知中，留空則不顯示
 Remark=
 

@@ -6,16 +6,17 @@ public static class ProcessMonitor
 {
     /// <summary>
     /// Finds all instances of <c>options.ProcessName</c> that exceed the configured
-    /// working-set threshold, kills them (unless <c>DryRun</c>), and returns info about each.
+    /// working-set threshold, kills them (unless <c>DryRun</c>), and returns what happened to
+    /// each, including those that were skipped or could not be killed.
     /// Processes hosting a protected Windows service are never killed.
     /// </summary>
-    public static IReadOnlyList<KilledProcessInfo> KillOverLimit(
+    public static IReadOnlyList<ProcessReport> KillOverLimit(
         MonitorOptions options,
         ILogger logger)
     {
         var thresholdBytes = (long)(options.MemThresholdGb * 1024L * 1024L * 1024L);
         var protectedServices = options.ParseProtectedServices();
-        var killed = new List<KilledProcessInfo>();
+        var reports = new List<ProcessReport>();
 
         // Resolve PID → hosted services once per pass. If the guard is enabled and the
         // lookup fails we abort rather than kill blind: an unguarded kill of a process
@@ -37,7 +38,7 @@ public static class ProcessMonitor
                     "Could not resolve hosted services via WMI — skipping this pass. " +
                     "No process will be killed while the protection guard cannot be evaluated. " +
                     "Set Monitor:ProtectedServices to an empty value to disable the guard.");
-                return killed;
+                return reports;
             }
         }
 
@@ -46,6 +47,11 @@ public static class ProcessMonitor
 
         foreach (var proc in processes)
         {
+            // Set once the process is known to be over the limit, so the catch block can tell a
+            // failed kill (worth an alert) from a failure to read the process at all
+            double? overLimitGb = null;
+            var hosted = servicesByPid.GetValueOrDefault(proc.Id) ?? [];
+
             try
             {
                 proc.Refresh();
@@ -55,17 +61,17 @@ public static class ProcessMonitor
                 if (memBytes <= thresholdBytes)
                     continue;
 
-                if (servicesByPid.TryGetValue(proc.Id, out var hosted))
+                overLimitGb = memGb;
+
+                var blocking = hosted.Where(protectedServices.Contains).ToList();
+                if (blocking.Count > 0)
                 {
-                    var blocking = hosted.Where(protectedServices.Contains).ToList();
-                    if (blocking.Count > 0)
-                    {
-                        logger.LogWarning(
-                            "{Name} PID={Pid} WorkingSet={MemGb:F2} GB is over the limit but hosts "
-                            + "protected service(s) {Services} — NOT killing",
-                            options.ProcessName, proc.Id, memGb, string.Join(", ", blocking));
-                        continue;
-                    }
+                    logger.LogWarning(
+                        "{Name} PID={Pid} WorkingSet={MemGb:F2} GB is over the limit but hosts "
+                        + "protected service(s) {Services} — NOT killing",
+                        options.ProcessName, proc.Id, memGb, string.Join(", ", blocking));
+                    reports.Add(new ProcessReport(proc.Id, memGb, ProcessOutcome.ProtectedSkipped, hosted));
+                    continue;
                 }
 
                 if (options.DryRun)
@@ -74,8 +80,8 @@ public static class ProcessMonitor
                         "[DryRun] {Name} PID={Pid} WorkingSet={MemGb:F2} GB > {Threshold} GB "
                         + "threshold — would kill (hosts: {Services})",
                         options.ProcessName, proc.Id, memGb, options.MemThresholdGb,
-                        hosted is { Count: > 0 } ? string.Join(", ", hosted) : "none");
-                    killed.Add(new KilledProcessInfo(proc.Id, memGb));
+                        hosted.Count > 0 ? string.Join(", ", hosted) : "none");
+                    reports.Add(new ProcessReport(proc.Id, memGb, ProcessOutcome.WouldKill, hosted));
                     continue;
                 }
 
@@ -83,7 +89,7 @@ public static class ProcessMonitor
                     "{Name} PID={Pid} WorkingSet={MemGb:F2} GB > {Threshold} GB threshold "
                     + "— killing (hosts: {Services})",
                     options.ProcessName, proc.Id, memGb, options.MemThresholdGb,
-                    hosted is { Count: > 0 } ? string.Join(", ", hosted) : "none");
+                    hosted.Count > 0 ? string.Join(", ", hosted) : "none");
 
                 proc.Kill();
 
@@ -92,11 +98,13 @@ public static class ProcessMonitor
                     logger.LogError(
                         "{Name} PID={Pid} did not exit within 3 s of Kill() — not reporting it as killed",
                         options.ProcessName, proc.Id);
+                    reports.Add(new ProcessReport(
+                        proc.Id, memGb, ProcessOutcome.KillFailed, hosted, "did not exit within 3 s"));
                     continue;
                 }
 
                 logger.LogInformation("{Name} PID={Pid} killed successfully", options.ProcessName, proc.Id);
-                killed.Add(new KilledProcessInfo(proc.Id, memGb));
+                reports.Add(new ProcessReport(proc.Id, memGb, ProcessOutcome.Killed, hosted));
             }
             catch (InvalidOperationException)
             {
@@ -105,6 +113,9 @@ public static class ProcessMonitor
             catch (Exception ex)
             {
                 logger.LogError(ex, "Failed to kill {Name} PID={Pid}", options.ProcessName, proc.Id);
+                if (overLimitGb is { } gb)
+                    reports.Add(new ProcessReport(
+                        proc.Id, gb, ProcessOutcome.KillFailed, hosted, ex.Message));
             }
             finally
             {
@@ -112,6 +123,6 @@ public static class ProcessMonitor
             }
         }
 
-        return killed;
+        return reports;
     }
 }

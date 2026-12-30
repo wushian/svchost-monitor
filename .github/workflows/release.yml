@@ -14,6 +14,7 @@ on:
         default: ''
 
 env:
+  SOLUTION: SvchostMonitor.sln
   PROJECT: SvchostMonitor.csproj
   ARTIFACT: SvchostMonitor
   CONFIGURATION: Release
@@ -56,11 +57,17 @@ jobs:
           "name=${{ env.ARTIFACT }}-$v-portable" >> $env:GITHUB_OUTPUT
           Write-Host "版本號:$v"
 
+      # 還原整個方案:測試專案與主專案都要,後面的測試與發佈步驟都用 --no-restore。
       # 不帶 -r <RID>:發佈型態固定為 portable framework-dependent 單一包。
       - name: 還原相依套件
-        run: dotnet restore ${{ env.PROJECT }}
+        run: dotnet restore ${{ env.SOLUTION }}
+
+      # 測試失敗就不發佈。
+      - name: 執行測試
+        run: dotnet test ${{ env.SOLUTION }} -c ${{ env.CONFIGURATION }} --no-restore --nologo
 
       # 目標機器需自行安裝 .NET 8 Runtime。publish 本身會建置,不需另外的 build 步驟。
+      # 只發佈主專案,測試專案的組件不會進到佈署包。
       - name: 發佈(portable, framework-dependent)
         run: >
           dotnet publish ${{ env.PROJECT }}

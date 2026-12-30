@@ -7,6 +7,7 @@ public sealed class Worker : BackgroundService
     private readonly ILogger<Worker> _logger;
     private readonly MonitorOptions  _monitor;
     private readonly TelegramOptions _telegram;
+    private readonly AlertThrottle   _throttle;
 
     public Worker(
         ILogger<Worker> logger,
@@ -16,6 +17,7 @@ public sealed class Worker : BackgroundService
         _logger   = logger;
         _monitor  = monitor.Value;
         _telegram = telegram.Value;
+        _throttle = new AlertThrottle(_monitor.RepeatAlertMinutes);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -31,12 +33,15 @@ public sealed class Worker : BackgroundService
         {
             try
             {
-                var killed = ProcessMonitor.KillOverLimit(_monitor, _logger);
+                var reports = ProcessMonitor.KillOverLimit(_monitor, _logger);
+                var now     = DateTimeOffset.UtcNow;
+                var due     = _throttle.SelectDue(reports, now);
 
-                if (killed.Count > 0)
+                // Mark only after a successful send: a lost alert is then due again next pass
+                if (due.Count > 0
+                    && await TelegramNotifier.SendAsync(_telegram, _monitor, due, _logger, stoppingToken))
                 {
-                    await TelegramNotifier.SendAsync(
-                        _telegram, _monitor, killed, _logger, stoppingToken);
+                    _throttle.MarkNotified(due, now);
                 }
             }
             catch (Exception ex)

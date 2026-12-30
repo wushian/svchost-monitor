@@ -1,6 +1,12 @@
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Options;
 using Serilog;
 using SvchostMonitor;
+
+// Log messages contain characters such as "—" that a legacy console code page (e.g. cp950)
+// prints as garbage. As a Windows service there is no console and the setter can throw.
+try { Console.OutputEncoding = System.Text.Encoding.UTF8; }
+catch (Exception) { /* cosmetic only — never a reason not to start */ }
 
 var logPath = Path.Combine(AppContext.BaseDirectory, "logs", "monitor-.log");
 
@@ -15,11 +21,21 @@ Log.Logger = new LoggerConfiguration()
         outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
     .CreateLogger();
 
-// --test mode: send a test Telegram notification and exit
+var iniPath = Path.Combine(AppContext.BaseDirectory, "sys.ini");
+
+// --test mode: send a test Telegram notification and exit.
+// Exit code 0 = delivered, 2 = not delivered (no sys.ini, Telegram not configured, send failed).
 if (args.Length > 0 && args[0].Equals("--test", StringComparison.OrdinalIgnoreCase))
 {
+    if (!File.Exists(iniPath))
+    {
+        Log.Error("{Path} not found — copy sys.ini.example to sys.ini and fill it in first", iniPath);
+        Log.CloseAndFlush();
+        return 2;
+    }
+
     var cfg = new ConfigurationBuilder()
-        .AddIniFile(Path.Combine(AppContext.BaseDirectory, "sys.ini"), optional: false)
+        .AddIniFile(iniPath, optional: false)
         .AddEnvironmentVariables()
         .AddCommandLine(args.Skip(1).ToArray())
         .Build();
@@ -27,15 +43,18 @@ if (args.Length > 0 && args[0].Equals("--test", StringComparison.OrdinalIgnoreCa
     var monitor  = cfg.GetSection(MonitorOptions.SectionName).Get<MonitorOptions>()  ?? new MonitorOptions();
     var telegram = cfg.GetSection(TelegramOptions.SectionName).Get<TelegramOptions>() ?? new TelegramOptions();
 
-    var dummy = new List<KilledProcessInfo> { new(9999, 2.55) };
+    var dummy = new List<ProcessReport>
+    {
+        new(9999, 2.55, monitor.DryRun ? ProcessOutcome.WouldKill : ProcessOutcome.Killed, [])
+    };
 
     using var loggerFactory = LoggerFactory.Create(b => b.AddSerilog());
     var testLogger = loggerFactory.CreateLogger("Test");
 
     Log.Information("Sending test Telegram notification …");
-    await TelegramNotifier.SendAsync(telegram, monitor, dummy, testLogger);
+    var delivered = await TelegramNotifier.SendAsync(telegram, monitor, dummy, testLogger);
     Log.CloseAndFlush();
-    return 0;
+    return delivered ? 0 : 2;
 }
 
 try
@@ -49,10 +68,8 @@ try
         {
             // Priority chain (low → high): sys.ini < env vars < CLI args
             config.Sources.Clear();
-            config.AddIniFile(
-                Path.Combine(AppContext.BaseDirectory, "sys.ini"),
-                optional: false,
-                reloadOnChange: true);
+            // Worker reads the options once at startup, so watching the file would achieve nothing
+            config.AddIniFile(iniPath, optional: false, reloadOnChange: false);
             config.AddEnvironmentVariables();
             config.AddCommandLine(args);
         })
@@ -61,14 +78,8 @@ try
             // Validated on start: a bad value must stop the host before the first pass runs
             services.AddOptions<MonitorOptions>()
                 .Bind(ctx.Configuration.GetSection(MonitorOptions.SectionName))
-                .Validate(o => !string.IsNullOrWhiteSpace(o.ProcessName),
-                    "Monitor:ProcessName must not be empty")
-                .Validate(o => double.IsFinite(o.MemThresholdGb) && o.MemThresholdGb > 0,
-                    "Monitor:MemThresholdGb must be a finite number greater than 0")
-                // Upper bound: Task.Delay's limit of int.MaxValue milliseconds, in whole seconds
-                .Validate(o => o.CheckIntervalSeconds is >= 1 and <= 2_147_483,
-                    "Monitor:CheckIntervalSeconds must be between 1 and 2147483")
                 .ValidateOnStart();
+            services.AddSingleton<IValidateOptions<MonitorOptions>, MonitorOptionsValidator>();
             services.Configure<TelegramOptions>(
                 ctx.Configuration.GetSection(TelegramOptions.SectionName));
             services.AddHostedService<Worker>();

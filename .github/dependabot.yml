@@ -1,0 +1,22 @@
+version: 2
+
+updates:
+  - package-ecosystem: nuget
+    directory: /
+    schedule:
+      interval: weekly
+    # 程式以 .NET 8 為目標,下列套件必須留在 8.x,只接受 minor / patch 更新。
+    # Serilog.Extensions.Hosting 的主版號跟著 Microsoft.Extensions.* 走,
+    # 升它的主版號會間接把整組 Microsoft.Extensions.* 帶離 8.x。
+    ignore:
+      - dependency-name: 'Microsoft.Extensions.*'
+        update-types: ['version-update:semver-major']
+      - dependency-name: 'System.*'
+        update-types: ['version-update:semver-major']
+      - dependency-name: 'Serilog.Extensions.Hosting'
+        update-types: ['version-update:semver-major']
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

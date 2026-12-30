@@ -15,17 +15,20 @@ Every `CheckIntervalSeconds` the worker runs one pass:
 1. Query WMI once for a PID → hosted-service map (skipped if the guard is disabled)
 2. `Process.GetProcessesByName(ProcessName)` — name only, no `.exe`, no path or user filter
 3. For each instance, compare `WorkingSet64` against `MemThresholdGb`
-4. Over the limit, but hosting a service in `ProtectedServices` → log a warning and **skip**
-5. Otherwise → `Kill()`, then `WaitForExit(3000)`; a process that does not exit within 3 s is
-   logged as an error and *not* reported as killed
-6. If the pass killed ≥ 1 process → one Telegram message listing all of them
-7. Sleep, repeat
+4. Over the limit, but hosting a service in `ProtectedServices` → log a warning, **do not kill**,
+   report as `PROTECTED`
+5. Otherwise → `Kill()`, then `WaitForExit(3000)`; report as `KILLED`. If the kill throws or the
+   process does not exit within 3 s → log an error and report as `KILL FAILED` with the reason
+6. Pick what to notify: a kill always; anything else the first time it is seen, then again only
+   every `RepeatAlertMinutes` (see [Repeated alerts](#repeated-alerts))
+7. If anything is left → one Telegram alert listing all of it, split into several messages if long
+8. Sleep, repeat
 
-With `DryRun=true`, step 5 is skipped entirely: over-limit processes are logged and still
-reported via Telegram (tagged `[DryRun]`), but nothing is killed.
+With `DryRun=true`, step 5 is skipped entirely: over-limit processes are logged and reported as
+`WOULD KILL (DryRun)`, but nothing is killed.
 
-If a pass throws, the exception is logged and the loop continues. A pass that kills nothing
-sends nothing. **If the WMI lookup fails while the guard is enabled, the whole pass is
+If a pass throws, the exception is logged and the loop continues. A pass that finds nothing over the
+limit sends nothing. **If the WMI lookup fails while the guard is enabled, the whole pass is
 skipped** — the tool refuses to kill blind rather than risk killing a critical service.
 
 ### Data flow
@@ -50,20 +53,28 @@ Process.GetProcessesByName             then, for each instance:
 WorkingSet64 over threshold? ──no────▶ ignored
               │ yes
               ▼
-hosts a protected service? ──yes─────▶ WRN log only, skipped (no Telegram)
-              │ no
-              ▼
-DryRun? ──yes────────────────────────▶ WRN log, added to the report, no Kill() ──┐
+hosts a protected service? ──yes─────▶ WRN log, no Kill() ──── PROTECTED ────────┐
               │ no                                                               │
               ▼                                                                  │
-Kill() + WaitForExit(3 s) ──failed───▶ ERR log only (no Telegram)                │
-              │ exited                                                           │
+DryRun? ──yes────────────────────────▶ WRN log, no Kill() ──── WOULD KILL ───────┤
+              │ no                                                               │
               ▼                                                                  │
-List<KilledProcessInfo> ◀────────────────────────────────────────────────────────┘
+Kill() + WaitForExit(3 s) ──failed───▶ ERR log ─────────────── KILL FAILED ──────┤
+              │ exited                                                           │
+              ▼ KILLED                                                           │
+List<ProcessReport> ◀────────────────────────────────────────────────────────────┘
+              │
+              ▼
+AlertThrottle.SelectDue                KILLED always passes; the rest once per
+              │                        RepeatAlertMinutes for each PID + outcome
               │ at least one entry
               ▼
-TelegramNotifier.SendAsync             POST api.telegram.org, MarkdownV2
-                                       HTTP 400 → one plain-text resend; otherwise no retry
+TelegramNotifier.SendAsync             POST api.telegram.org, MarkdownV2, split if long
+              │                        HTTP 400 → one plain-text resend; otherwise no retry
+              │ every message delivered
+              ▼
+AlertThrottle.MarkNotified             after a failed send this is skipped, so everything
+                                       except KILLED is sent again on the next pass
 
 Every log line goes to Serilog: console + logs\monitor-YYYYMMDD.log (rolls daily, keeps 30)
 ```
@@ -73,19 +84,23 @@ Every log line goes to Serilog: console + logs\monitor-YYYYMMDD.log (rolls daily
 | File | Responsibility |
 |------|----------------|
 | `Program.cs` | Serilog bootstrap, `--test` short-circuit path, generic host + `UseWindowsService`, config chain, startup validation of `[Monitor]` |
-| `Worker.cs` | `BackgroundService` polling loop; catches per-cycle exceptions, calls monitor + notifier |
-| `ProcessMonitor.cs` | Enumerates processes by name, applies the protected-service guard, compares `WorkingSet64`, kills, returns what was killed |
+| `Worker.cs` | `BackgroundService` polling loop; catches per-cycle exceptions, calls monitor → throttle → notifier |
+| `ProcessMonitor.cs` | Enumerates processes by name, applies the protected-service guard, compares `WorkingSet64`, kills, returns a report for every over-limit process |
+| `AlertThrottle.cs` | Decides which reports are due for notification; no clock or I/O of its own |
 | `ServiceHostLookup.cs` | One WMI `Win32_Service` query → PID-to-hosted-service-names map |
-| `TelegramNotifier.cs` | Builds the MarkdownV2 alert with escaping, resolves host IP, POSTs to the Telegram Bot API, falls back to plain text on 400 |
-| `Models.cs` | `MonitorOptions`, `TelegramOptions`, `KilledProcessInfo` record |
+| `TelegramNotifier.cs` | Builds the MarkdownV2 alert with escaping, splits long ones, resolves host IP, POSTs to the Telegram Bot API, falls back to plain text on 400 |
+| `Models.cs` | `MonitorOptions` and its validation, `TelegramOptions`, `ProcessReport` record, `ProcessOutcome` enum |
 | `sys.ini.example` | Tracked configuration template |
 | `sys.ini` | Real local configuration — **gitignored**; if it exists it is copied to the build output, never to publish output |
 | `install_service.bat` | Admin-only: create `sys.ini` from the template if missing, `sc create` the service as `LocalSystem`, auto-start, set failure recovery, then `net start` |
 | `uninstall_service.bat` | Admin-only: `net stop` + `sc delete` |
 | `SvchostMonitor.csproj` | `net8.0-windows`, Worker SDK, nullable + implicit usings enabled; keeps `sys.ini` out of publish output |
-| `SvchostMonitor.sln` | Visual Studio solution containing the one project |
+| `SvchostMonitor.sln` | Visual Studio solution: the program and its test project |
 | `Properties/PublishProfiles/FolderProfile.pubxml` | Visual Studio folder-publish profile; not used by the release workflow |
-| `.github/workflows/release.yml` | Tag-triggered build + GitHub Release with one portable zip |
+| `.github/workflows/release.yml` | Tag-triggered tests + build + GitHub Release with one portable zip |
+| `.github/workflows/ci.yml` | Build (warnings as errors) + tests on pushes to `master` and pull requests |
+| `.github/dependabot.yml` | Weekly update PRs for NuGet packages and GitHub Actions; keeps the .NET packages on 8.x |
+| `tests/SvchostMonitor.Tests/` | xUnit tests, see [Tests](#tests) |
 
 ## Requirements
 
@@ -119,6 +134,9 @@ ProcessName=svchost
 MemThresholdGb=2.0
 ; Seconds between passes
 CheckIntervalSeconds=300
+; Minutes before a process that is still over the limit but was not killed is reported again;
+; 0 = every pass
+RepeatAlertMinutes=60
 ; Free-text label shown in the Telegram alert; omitted from the message when blank
 Remark=
 ; true = log and notify what would be killed, but kill nothing.
@@ -142,10 +160,27 @@ The `[Monitor]` values are checked at startup, before the first pass:
 | `ProcessName` | not empty or whitespace |
 | `MemThresholdGb` | finite number greater than 0 |
 | `CheckIntervalSeconds` | 1 to 2147483 |
+| `RepeatAlertMinutes` | 0 to 525600 (one year) |
 
 An invalid value stops the service from starting: the log gets a `[FTL] Host terminated unexpectedly`
 entry with a message naming the key and its allowed range, and the process exits with code 1.
 Verified 2026-12-30 in console mode for each rule: no pass ran. `--test` does not run these checks.
+
+### Repeated alerts
+
+`RepeatAlertMinutes` (default 60, also when the key is missing) keeps a process that stays over the
+limit from being sent to Telegram every pass. It applies to the three outcomes that can persist:
+`WOULD KILL`, `PROTECTED`, and `KILL FAILED`. For each PID and outcome:
+
+- The first occurrence is sent at once, then again only after `RepeatAlertMinutes` have passed since
+  the last *successful* send. A failed send does not count, so it is tried again on the next pass.
+- If a pass no longer reports it (the process exited or dropped below the threshold), it is
+  forgotten. The next occurrence is sent at once.
+- `0` turns this off: everything is sent every pass.
+
+`KILLED` is never held back. The log file is not affected either: it gets a line for each over-limit
+process on every pass. The state is in memory only, so restarting the service sends everything
+again.
 
 ### Keeping secrets out of the file
 
@@ -159,8 +194,8 @@ setx Telegram__ChatId   "-1001234567890" /M
 (Double underscore is the .NET configuration separator; `/M` sets it machine-wide so the
 `LocalSystem` service account sees it.)
 
-- **Do not drop the `/M`.** The header of `sys.ini.example` shows `setx` without it, which sets a
-  per-user variable that the `LocalSystem` service never sees.
+- **Do not drop the `/M`.** Without it `setx` sets a per-user variable that the `LocalSystem` service
+  never sees.
 - **Reboot after changing a machine-wide variable.** A plain service restart does not pick it up:
   Windows services inherit the Service Control Manager's environment, which is refreshed at reboot
   (known Windows behaviour, not verified here).
@@ -192,9 +227,8 @@ so it reads lower than the "Commit size" column and roughly matches Task Manager
 sys.ini  <  Environment Variables  <  CLI Arguments
 ```
 
-Values are bound **once at startup** into `IOptions<T>`. Although `sys.ini` is registered with
-`reloadOnChange: true`, the worker captures `.Value` in its constructor, so **editing `sys.ini`
-while the service runs has no effect** — restart it.
+Values are read **once at startup**; `sys.ini` is registered with `reloadOnChange: false` and not
+watched. **Editing `sys.ini` while the service runs has no effect** — restart it.
 
 ### Telegram setup
 
@@ -207,9 +241,10 @@ warning saying `N process(es) went unreported` and returns — the kill still ha
 
 ## Download a release
 
-Pushing a `v*` tag runs `.github/workflows/release.yml` (`windows-latest`, .NET 8 SDK) and publishes
-a GitHub Release with one zip, `SvchostMonitor-<version>-portable.zip`. It is a framework-dependent
-build: **the target machine must have the .NET 8 Runtime installed.**
+Pushing a `v*` tag runs `.github/workflows/release.yml` (`windows-latest`, .NET 8 SDK), which runs the
+tests and, if they pass, publishes a GitHub Release with one zip,
+`SvchostMonitor-<version>-portable.zip`. It is a framework-dependent build: **the target machine must
+have the .NET 8 Runtime installed.**
 
 The zip (~1.2 MB) contains:
 
@@ -235,8 +270,11 @@ console mode with `DryRun=true` once the template is copied to `sys.ini`. Not ex
 `install_service.bat` with admin rights (`sc create`, `sc failure`).
 
 Running the workflow manually from a branch (`workflow_dispatch`) only uploads a workflow artifact;
-it creates no Release (verified 2026-12-30). There is no CI on ordinary pushes or pull requests — the
-build is only checked when a tag is pushed.
+it creates no Release (verified 2026-12-30, before the test step was added).
+
+Pushes to `master` and pull requests run `.github/workflows/ci.yml`: restore, Release build with
+warnings as errors, tests. It never creates a release. The commands of `ci.yml` and of the updated
+`release.yml` were run locally on 2026-12-30; neither file has run on GitHub yet.
 
 ## Build
 
@@ -256,6 +294,17 @@ publishing into an empty folder with a `sys.ini` present in the project folder. 
 delete old files, though: a `publish\` folder left from before this change can still hold a
 `sys.ini`, so check it before handing the folder out. `dotnet build` and `dotnet run` still copy
 `sys.ini` to `bin\`.
+
+### Tests
+
+```bat
+dotnet test SvchostMonitor.sln
+```
+
+Verified 2026-12-30: 51 passed, 0 failed, 0 skipped. They cover MarkdownV2 escaping, message building
+and splitting, parsing of `ProtectedServices`, validation of `[Monitor]`, and the alert throttle. They
+use no network or WMI and kill nothing, so `ProcessMonitor`, `ServiceHostLookup`, the `Worker` loop,
+and the actual Telegram POST are not covered.
 
 ### Self-contained variant (optional)
 
@@ -308,19 +357,24 @@ SvchostMonitor.exe --test
 
 This sends **one dummy alert** and exits — it does not enumerate or kill anything. The payload
 is hard-coded as `PID 9999 | 2.55 GB`. With `DryRun=false` the success line says
-`1 process(es) KILLED`; that is the fixed test payload, not a real kill.
+`1 killed`; that is the fixed test payload, not a real kill.
 
 ```
 11:08:44 [INF] Sending test Telegram notification …
-11:08:46 [INF] Telegram notification sent (1 process(es) KILLED)
+11:08:46 [INF] Telegram notification sent (1 killed)
 ```
 
 With `DryRun=true` in `sys.ini` (the template's setting) the line ends
-`(1 process(es) WOULD KILL (DryRun))` instead, and the alert title carries `[DryRun]`.
+`(1 would kill (DryRun))` instead, and the alert title carries `[DryRun]`.
 
-**Read the log line, not the exit code.** `--test` exits with code 0 even when Telegram is
-unconfigured or the POST fails. The exception is a missing `sys.ini`: `--test` requires the file and
-throws without it. Before the first install, copy it manually as in Step 2.
+| Exit code | Meaning |
+|-----------|---------|
+| 0 | Telegram accepted the alert |
+| 2 | Not delivered: `sys.ini` is missing, Telegram is unconfigured or still has the placeholders, or the send failed. The log line says which |
+
+Verified 2026-12-30: code 2 for placeholder values and for a missing `sys.ini`. A real delivery (0)
+and a failed POST (2) were not run with this version. `--test` needs `sys.ini` even if the values come
+from environment variables; before the first install, copy it manually as in Step 2.
 
 ### Step 4 — Install as a Windows Service
 
@@ -415,7 +469,7 @@ is `Information`, so the per-pass `Found N instance(s)` line (logged at `Debug`)
 2026-05-15 10:00:00 [WRN] svchost PID=1408 WorkingSet=2.50 GB is over the limit but hosts protected service(s) DcomLaunch, PlugPlay — NOT killing
 2026-05-15 10:00:00 [WRN] svchost PID=1234 WorkingSet=2.31 GB > 2 GB threshold — killing (hosts: DiagTrack)
 2026-05-15 10:00:00 [INF] svchost PID=1234 killed successfully
-2026-05-15 10:00:01 [INF] Telegram notification sent (1 process(es) KILLED)
+2026-05-15 10:00:01 [INF] Telegram notification sent (1 killed, 1 protected)
 ```
 
 ## Telegram alert example
@@ -428,11 +482,18 @@ is `Information`, so the per-pass `Found N instance(s)` line (logged at `Debug`)
 📋 Process: svchost
 📝 Remark: 產線A機台
 
+• PID 1408 | 2.50 GB → PROTECTED, not killed (hosts: DcomLaunch, PlugPlay)
 • PID 1234 | 2.31 GB → KILLED
+• PID 5678 | 2.12 GB → KILL FAILED (did not exit within 3 s)
 ```
 
-With `DryRun=true` the title reads `Process Memory Alert [DryRun]` and each line ends
-`→ WOULD KILL (DryRun)`.
+With `DryRun=true` the title reads `Process Memory Alert [DryRun]`, and processes that would have been
+killed end with `→ WOULD KILL (DryRun)`. `hosts:` lists every service in the process, not only the
+protected ones.
+
+Telegram rejects messages over 4096 characters, so a long alert is split into messages of at most
+3500. Each repeats the header and adds `(part 1/3)` to the title. Very long values are cut off with
+`…`: `Remark` at 500 characters, a service list or failure reason at 600.
 
 The message is sent as `MarkdownV2` with every interpolated value escaped, so a `Remark`
 containing `_ * [ ] ( ) \` or a Windows path is safe. If Telegram still rejects the formatting
@@ -462,39 +523,32 @@ adapter's address, not the LAN address.
   services; a non-service process that happens to share the name is killed on sight.
 - **`DryRun` defaults to `false` when the key is missing.** Only the template ships with `true`; the
   C# default is still `false`, so a `sys.ini` that omits `DryRun` kills for real.
-- **Config is not hot-reloaded** despite `reloadOnChange: true`; `IOptions<T>` binds once at
-  startup. Restart the service after editing `sys.ini`.
-- **No retry on the Telegram POST.** A transient failure (timeout, 429, 5xx) loses that alert —
-  logged, never resent. The plain-text fallback covers *formatting* rejections (400) only.
+- **Config is not hot-reloaded.** Restart the service after editing `sys.ini`.
+- **A failed `KILLED` alert is not sent again.** If the POST fails (timeout, 429, 5xx), the kill is
+  only in the log: the process is gone, so the next pass has nothing to report. The other outcomes are
+  sent again on the next pass. The plain-text fallback covers *formatting* rejections (400) only.
+- **If one message of a split alert fails, the next pass resends the whole alert** except the kills,
+  so some lines can arrive twice.
+- **A process hovering around the threshold can alert more often than `RepeatAlertMinutes`.** Each
+  pass below the threshold makes the program forget it. The same happens to every process when a pass
+  is skipped because WMI failed.
 - **An empty, placeholder, or wrong `BotToken`/`ChatId` is visible only in the log** — processes are
   still killed. Blank or `YOUR_…` values log a warning; wrong ones log the Telegram API error.
-- **An over-limit process that is protected is never reported to Telegram.** It produces a WRN log
-  line every pass and nothing else, so a leaking critical `svchost` — the case you most want to hear
-  about — is visible only in the log file. The same goes for a `Kill()` that fails (access denied,
-  or no exit within 3 s): ERR in the log each pass, no alert.
-- **DryRun re-reports every pass.** The same over-limit processes are re-sent to Telegram every
-  `CheckIntervalSeconds` for as long as they stay over the threshold.
-- **Very long reports can be rejected.** Telegram limits a message to 4096 characters. If a pass
-  reports enough processes to exceed that, both the MarkdownV2 send and the plain-text fallback get
-  a 400 and the alert is lost (inferred, not tested).
 - **Killed services are not restarted by this tool.** Whether a service hosted in the killed
   `svchost` comes back depends on that service's own recovery settings in the Service Control
   Manager (inferred — a real kill has not been executed here).
 - **WMI is queried every pass.** On a machine with ~100 `svchost` instances this is one extra
   round trip per `CheckIntervalSeconds` — negligible at the 300 s default, wasteful if you set
   the interval to a few seconds.
-- **Console output is garbled on non-UTF-8 consoles.** Log messages contain `—` and `…`; verified on
-  a cp950 (Traditional Chinese) console, they print as `�X`. The log file is unaffected.
-- **`dotnet list package --vulnerable --include-transitive` flags transitive `System.Text.Json`
-  8.0.0** (GHSA-hh2w-p6rv-4g7w and GHSA-8g4q-xg66-9fp4, both High). Both concern deserializing
-  untrusted JSON; this program only serializes its own payload. The pinned `8.0.0` package versions
-  are what pull it in.
-- **No tests.** The repository contains no test project.
+- **Running the exe switches its console to UTF-8** so that `—` and `…` print correctly. In a `cmd`
+  window that code page may stay active after the program exits; `chcp 950` (or your usual code page)
+  sets it back.
 - **Service installation and the real kill path are unverified here.** Verified 2026-12-30: the
   Debug build in console mode with `--Monitor:DryRun true --Monitor:MemThresholdGb 0.05` and Telegram
   disabled, on a machine with 101 `svchost` instances. The WMI map covered all of them, the instance
   hosting `BrokerInfrastructure, DcomLaunch, PlugPlay, Power` was skipped by the guard, and 3 others
   were listed as "would kill". Still **not** executed: `sc create` installation, the
-  `sc failure` recovery settings, a real `Kill()`, and a live Telegram delivery in this pass.
+  `sc failure` recovery settings, a real `Kill()` (successful or failed), and a live Telegram delivery
+  with this version.
   The `sys.ini` creation step of `install_service.bat` was tested on its own, without the `sc`
   commands.
