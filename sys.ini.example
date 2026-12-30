@@ -23,8 +23,9 @@ CheckIntervalSeconds=300
 Remark=
 
 ; 演練模式：true 時只記錄「會殺掉誰」並照常發 Telegram，但不真的 Kill。
-; 第一次部署或調整門檻後，建議先跑一輪 DryRun 確認鎖定的對象正確。
-DryRun=false
+; 範本刻意預設為演練模式：請先從 log 的「would kill」確認鎖定的對象正確，
+; 再改為 false 才會真的 Kill（改完需重新啟動服務）。
+DryRun=true
 
 ; 保護名單：託管以下任一服務的行程一律不殺（不分大小寫，逗號分隔）。
 ; 留空 = 停用保護（不建議，除非監測目標不是 svchost）。

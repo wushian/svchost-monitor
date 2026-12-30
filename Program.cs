@@ -58,8 +58,17 @@ try
         })
         .ConfigureServices((ctx, services) =>
         {
-            services.Configure<MonitorOptions>(
-                ctx.Configuration.GetSection(MonitorOptions.SectionName));
+            // Validated on start: a bad value must stop the host before the first pass runs
+            services.AddOptions<MonitorOptions>()
+                .Bind(ctx.Configuration.GetSection(MonitorOptions.SectionName))
+                .Validate(o => !string.IsNullOrWhiteSpace(o.ProcessName),
+                    "Monitor:ProcessName must not be empty")
+                .Validate(o => double.IsFinite(o.MemThresholdGb) && o.MemThresholdGb > 0,
+                    "Monitor:MemThresholdGb must be a finite number greater than 0")
+                // Upper bound: Task.Delay's limit of int.MaxValue milliseconds, in whole seconds
+                .Validate(o => o.CheckIntervalSeconds is >= 1 and <= 2_147_483,
+                    "Monitor:CheckIntervalSeconds must be between 1 and 2147483")
+                .ValidateOnStart();
             services.Configure<TelegramOptions>(
                 ctx.Configuration.GetSection(TelegramOptions.SectionName));
             services.AddHostedService<Worker>();

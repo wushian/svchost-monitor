@@ -5,7 +5,7 @@ if %errorLevel% neq 0 (
     pause & exit /b 1
 )
 
-set SVC_NAME=ProcessMemMonitor
+set "SVC_NAME=ProcessMemMonitor"
 
 echo Stopping service ...
 net stop %SVC_NAME% >nul 2>&1

@@ -1,6 +1,6 @@
 @echo off
 :: ============================================================
-:: Process Memory Monitor — Install as Windows Service
+:: Process Memory Monitor - Install as Windows Service
 :: Must be run as Administrator
 :: EXE must already exist in the same folder as this script.
 :: ============================================================
@@ -10,16 +10,14 @@ if %errorLevel% neq 0 (
     pause & exit /b 1
 )
 
-set SCRIPT_DIR=%~dp0
-set EXE=%SCRIPT_DIR%SvchostMonitor.exe
-set SVC_NAME=ProcessMemMonitor
-set SVC_DISPLAY=Process Memory Monitor
+set "SCRIPT_DIR=%~dp0"
+set "EXE=%SCRIPT_DIR%SvchostMonitor.exe"
+set "SVC_NAME=ProcessMemMonitor"
+set "SVC_DISPLAY=Process Memory Monitor"
 
-:: Verify EXE exists before proceeding
-if not exist "%EXE%" (
-    echo [ERROR] SvchostMonitor.exe not found in %SCRIPT_DIR%
-    pause & exit /b 1
-)
+:: Verify EXE exists before proceeding.
+:: Keep this on one line: a ")" in the path would close a parenthesised block early.
+if not exist "%EXE%" echo [ERROR] SvchostMonitor.exe not found in "%SCRIPT_DIR%" & pause & exit /b 1
 
 echo ============================================================
 echo  Installing: %SVC_NAME%
@@ -48,6 +46,10 @@ if %errorLevel% neq 0 ( echo [ERROR] sc create failed & pause & exit /b 1 )
 
 sc description %SVC_NAME% "Monitors a Windows process and kills instances exceeding the configured memory threshold. Sends Telegram alerts."
 
+:: Recovery: restart 60 s after the 1st and 2nd failure, then give up until a day without failures
+sc failure %SVC_NAME% reset= 86400 actions= restart/60000/restart/60000//
+if %errorLevel% neq 0 ( echo [WARN] Could not set service recovery options )
+
 :: Start service
 echo [3/3] Starting service ...
 net start %SVC_NAME%
@@ -58,5 +60,8 @@ echo Done!
 echo.
 echo  Edit sys.ini to set Telegram BotToken + ChatId, then restart:
 echo    net stop %SVC_NAME%  ^&  net start %SVC_NAME%
+echo.
+echo  The sys.ini template ships with DryRun=true: nothing is killed, only logged.
+echo  Once the log shows the right targets, set DryRun=false in sys.ini and restart.
 echo.
 pause
