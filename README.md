@@ -227,13 +227,16 @@ It does not contain `sys.ini` — the workflow fails if one is present — so:
 
 > **v0.1.0 and v0.1.1 use the old layout**: two zips each, `SvchostMonitor-<version>-win-x64.zip`
 > (framework-dependent) and `SvchostMonitor-<version>-win-x64-self-contained.zip` (single exe, no
-> runtime needed). The single portable zip applies from the next release. Its contents and size
-> above come from running the workflow's publish and zip commands locally on 2026-12-30; the updated
-> workflow has not run on GitHub yet.
+> runtime needed). v0.1.2 is the first release with the single portable zip.
+
+Verified 2026-12-30 by downloading `SvchostMonitor-0.1.2-portable.zip` (1,224,027 bytes, 50 files):
+it has the files listed above and no `sys.ini`, the exe reports version `0.1.2`, and it starts in
+console mode with `DryRun=true` once the template is copied to `sys.ini`. Not executed anywhere yet:
+`install_service.bat` with admin rights (`sc create`, `sc failure`).
 
 Running the workflow manually from a branch (`workflow_dispatch`) only uploads a workflow artifact;
-it creates no Release. There is no CI on ordinary pushes or pull requests — the build is only
-checked when a tag is pushed.
+it creates no Release (verified 2026-12-30). There is no CI on ordinary pushes or pull requests — the
+build is only checked when a tag is pushed.
 
 ## Build
 
